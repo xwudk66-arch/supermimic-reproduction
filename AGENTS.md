@@ -16,6 +16,6 @@ Use SuperMimic v3 Fig. 2, Eqs. 1–3 and Algorithm A.1. Tracking clips provide g
 
 Begin with a single CPU simulation and a G1 walking clip. Later verify improvement in physics across multiple clips. Defer GPU throughput tuning, full datasets, velocity interfaces and deployment. Record changes to noise, resets, gains and network size as experimental deviations. No environment, replay, model or training code has been written at handoff. Never report setup or reference playback as learned control.
 
-## First conversation
+## Active assignment
 
-Help the learner open the scene and distinguish MjModel, MjData and the viewer. Explain why playing poses differs from applying controls. Then help them design reset, one control interval and a copied transition. Check names, units, time alignment and terminal state before introducing Torch. Do not assume the laptop files exist on Colab. Keep credentials, datasets and checkpoints out of Git.
+Read CollectData.md before Environment.md. The learner understands the three phases and needs first-project implementation guidance. Start at 1.1 load_clip. Teach one function at a time in Chinese. Explain its file, purpose, example input, type, shape, output, useful API parameters and one observable check. Wait for the learner before introducing another function. Keep future assignments in the document. Do not assume Colab has the local files or share credentials, data or checkpoints through Git.
