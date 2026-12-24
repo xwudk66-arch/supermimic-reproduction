@@ -182,3 +182,57 @@ def test_b16_physics(api):
         torch.testing.assert_close(
             w[k], d[k][(idx // 64)[:, None], (idx % 64)[:, None] + torch.arange(8)]
         )
+
+
+def test_b14_singleton_all_done(api):
+    b = build(api, 1)
+    b.insert(row(5, end=(0,), cut=(1,)))
+    w = b.sample(1, 128)
+    assert w.batch_size == (128, 1)
+    assert set(w["x"].flatten().tolist()) == {5, 105}
+    assert (w["terminated"] | w["truncated"]).all()
+
+
+def test_b15_current_distribution(api):
+    b = build(api, 6, 1)
+    for t in range(4):
+        b.insert(row(t, n=1, end=(0,) if t == 0 else ()))
+    for length in (1, 6):
+        w, pad = b.sample_causal(length, 4096)
+        x = w["x"][:, -1, 0].long()
+        assert set(x.tolist()) == set(range(4))
+        assert (torch.bincount(x) - 1024).abs().max() < 160
+        assert not pad[:, -1].any()
+
+
+@pytest.mark.parametrize("history", [1, 4])
+def test_b16_official_start(api, history):
+    from supermimic.envs.world_model_env import sample_start
+
+    data = torch.load(
+        Path(__file__).resolve().parents[1] / "data/b0.pt",
+        map_location="cpu",
+        weights_only=True,
+    )
+    if history == 1:
+        data.pop("actor_obs")
+    td = TensorDict(data, batch_size=[2, 64])
+    schema = {
+        k: api.FieldSpec(v.shape[-1] if v.ndim == 3 else 0, v.dtype)
+        for k, v in td.items()
+    }
+    b = api.ReplayBuffer(schema, 8, 2)
+    b.insert(td[:, 0])
+    start = sample_start(b, history_length=history, batch_size=16)
+    assert start.batch_size == (16,)
+    assert start["state"].shape == (16, 71)
+    if history == 1:
+        assert "sensor_window" not in start and "pad_mask" not in start
+    else:
+        assert start["sensor_window"].shape == (16, 4, 93)
+        torch.testing.assert_close(
+            start["sensor_window"], start["actor_obs"][:, None].expand(-1, 4, -1)
+        )
+        assert start["pad_mask"][:, :-1].all()
+        assert not start["pad_mask"][:, -1].any()
+    assert set(b._storage.keys()) == set(data)
