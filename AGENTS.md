@@ -12,3 +12,6 @@ For every subtask using a framework API, explain imports, object creation, exact
 - Leave implementation choices to the learner. Explain unfamiliar MuJoCo operations, aliasing or timing dependencies step by step when needed. Keep routine NumPy, pandas, pathlib and Torch guidance concise.
 - Include numerical examples, isolated tests, edge cases and integration checks. Explain the cost of a missing guard. Check external inputs and prevent silent corruption at episode boundaries. Test fixed assumptions without repeating checks in every helper.
 - Report saved-source tests separately from exploratory in-memory fixes. Keep credentials, assets, clips, checkpoints and unrelated files out of Git.
+
+## B0 verified and B1 issued · 2026-12-24
+Use ../supermimic/.venv/Scripts/python.exe on Windows. README.md pins both sibling revisions. CPU only tested, two GenCoord G1 environments x 64 steps, 50 Hz. data/b0.pt stays local. The B1 scaffold is intentionally unimplemented. See assignments/B1.md. Run python -m pytest tests -q for the learner. --reference tests the official implementation only (16 passed). Follow the upstream replay_buffer.py interfaces. The default runner uses rep_state and history_length=1. The fixture also retains actor_obs for the optional proprio history path. Do not infer eight state transitions from eight rows.
