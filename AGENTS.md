@@ -1,7 +1,7 @@
 # SuperMimic core algorithm reproduction
 
-## Approved scope · 2026-12-24
-The B series replaces A1–A6. Retire the custom simulator. Target Level 2, improving tracking across a few clips using one shared model and policy. Begin with GenCoord G1. Local development and later cloud training.
+## Approved scope · 2026-12-24 (updated 2026-12-29)
+The B series replaces A1–A6. Retire the custom simulator. Target Level 3 (full paper-scale reproduction standard, preserving multi-encoder extensibility, full dynamics/representation fidelity, and paper hyperparameters). Begin with GenCoord G1. Local development and later cloud training.
 Antigravity owns B0/infrastructure, API guidance, assignment design, unit and integration tests, debugging, and review (taking over all former Codex responsibilities as of 2026-12-29). The learner writes B1–B10. Never provide the solution unless asked. Mirror the sibling HybridRobotics/supermimic architecture and mjlab_research dependency. Reuse task physics, assets, motion processing, sensors, tracking functions, logging and engineering. Keep differentiable imagination learner-owned.
 B0 verify real transitions and save a small fixture before B1. B1 replay, B2 actor, B3 collection, B4 deterministic dynamics, B5 autoregressive fitting on logged actions (k=8), B6 differentiable imagination with fresh actions (H=32), B7 critic and fixed lambda returns, B8 actor gradients through frozen models, B9 online alternating loop, B10 simulator evaluation. Follow paper v3 Fig. 2, Eqs. 1–3 and Algorithm A.1. Document upstream differences.
 For every subtask using a framework API, explain imports, object creation, exact call, returns, devices, side effects, auto-reset, timing and how to inspect real data. Identify the upstream file and symbol. Give small API examples without implementing the algorithm.
