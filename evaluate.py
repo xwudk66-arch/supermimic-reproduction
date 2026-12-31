@@ -1,0 +1,194 @@
+"""B10: Deterministic Simulator Evaluation and Imagined-vs-Simulated Diagnostics."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import torch
+from tensordict import TensorDict
+
+from supermimic.tasks.task_spec import TaskSpec, build_actor_obs_td
+
+
+@torch.no_grad()
+def evaluate_policy_in_sim(
+    env: Any,
+    actor: torch.nn.Module,
+    representation: Any,
+    task_specs: list[TaskSpec],
+    num_steps: int,
+    *,
+    history_length: int = 1,
+    device: str = "cpu",
+) -> dict[str, float]:
+    """Evaluate a deterministic policy in real MuJoCo (no action or sensor noise).
+
+    Reports undiscounted normalized return (divided by ``num_steps * max_step_reward``),
+    average steps survived before first failure, and early failure rate.
+    """
+    was_training = actor.training
+    actor.eval()
+
+    base = env.unwrapped
+    motion_cmd = base.command_manager.get_term("motion")
+    motion = motion_cmd.motion
+    reward_mgr = base.reward_manager
+    dt = base.step_dt if base.cfg.scale_rewards_by_dt else 1.0
+    max_step_reward = dt * sum(
+        reward_mgr.get_term_cfg(name).weight
+        for name in reward_mgr.active_terms
+        if reward_mgr.get_term_cfg(name).weight > 0.0
+    )
+
+    obs, _ = env.reset()
+    num_envs = env.num_envs
+    sim_history: torch.Tensor | None = None
+    if history_length > 1:
+        sim_history = (
+            obs["actor"].to(device).unsqueeze(1).repeat(1, history_length, 1)
+        )
+
+    alive = torch.ones(num_envs, dtype=torch.bool, device=device)
+    failed = torch.zeros(num_envs, dtype=torch.bool, device=device)
+    survived_steps = torch.zeros(num_envs, dtype=torch.float32, device=device)
+    total_return = torch.zeros(num_envs, dtype=torch.float32, device=device)
+
+    for _ in range(num_steps):
+        curr_states = obs["full_state"].to(device).clone()
+        sim_actor_obs = obs["actor"].to(device).clone()
+        motion_times = motion_cmd.time_steps.to(device).clone()
+
+        rep_state = representation.represent(curr_states)
+        aux_state = representation.extract_aux_state(curr_states)
+        sensor = representation.compute_actor_sensor(
+            rep_state, sim_actor_obs, noisy=False
+        )
+        history = (
+            sensor.unsqueeze(1) if history_length == 1 else sim_history
+        )
+        goals = {
+            ts.name: ts.extract_training_goal(motion, motion_times, aux_state)
+            for ts in task_specs
+        }
+        actor_td = build_actor_obs_td(goals, history)
+        actions = actor(actor_td)
+
+        obs, rewards, dones, extras = env.step(actions)
+        rewards = rewards.to(device)
+        truncated = extras.get(
+            "time_outs", torch.zeros(num_envs, dtype=torch.bool, device=device)
+        ).to(device=device, dtype=torch.bool)
+        terminated = dones.to(device).bool() & ~truncated
+
+        # Accumulate return and survival only while the initial episode is still alive.
+        total_return += torch.where(alive, rewards, torch.zeros_like(rewards))
+        survived_steps += alive.float()
+        failed |= alive & terminated
+        alive &= ~dones.to(device).bool()
+
+        if history_length > 1 and sim_history is not None:
+            next_sensor = obs["actor"].to(device)
+            shifted = torch.cat([sim_history[:, 1:], next_sensor.unsqueeze(1)], dim=1)
+            reset_mask = dones.to(device).bool().view(-1, 1, 1)
+            sim_history = torch.where(reset_mask, next_sensor.unsqueeze(1), shifted)
+
+    if was_training:
+        actor.train()
+
+    max_possible = max(num_steps * max_step_reward, 1e-8)
+    return {
+        "normalized_return": float((total_return / max_possible).mean().item()),
+        "raw_return": float(total_return.mean().item()),
+        "mean_steps_survived": float(survived_steps.mean().item()),
+        "early_failure_rate": float(failed.float().mean().item()),
+    }
+
+
+@torch.no_grad()
+def compare_imagined_vs_simulated(
+    env: Any,
+    wm_env: Any,
+    actor: torch.nn.Module,
+    representation: Any,
+    sim_context: Any,
+    task_specs: list[TaskSpec],
+    *,
+    horizon: int = 8,
+    device: str = "cpu",
+) -> dict[str, float]:
+    """Compare undiscounted return and predicted state error on matched starts.
+
+    Detects model exploitation: if imagined return climbs while simulated return stays
+    low or diverges, the policy is exploiting inaccuracies in the learned dynamics.
+    """
+    was_training = actor.training
+    actor.eval()
+    wm_env.dynamics.eval()
+
+    base = env.unwrapped
+    motion_cmd = base.command_manager.get_term("motion")
+    motion = motion_cmd.motion
+
+    obs, _ = env.reset()
+    start_state = obs["full_state"].to(device).clone()
+    start_prev_action = base.action_manager.action.to(device).clone()
+    start_motion_time = motion_cmd.time_steps.to(device).clone()
+    start_sim_ctx = sim_context.read(base).to(device).clone()
+    start_actor_obs = obs["actor"].to(device).clone()
+
+    # 1) Roll out deterministic actor in real MuJoCo simulator.
+    sim_return = torch.zeros(env.num_envs, device=device)
+    sim_rep_states: list[torch.Tensor] = []
+    sim_obs = obs
+    for _ in range(horizon):
+        cs = sim_obs["full_state"].to(device).clone()
+        sa = sim_obs["actor"].to(device).clone()
+        mt = motion_cmd.time_steps.to(device).clone()
+        rs = representation.represent(cs)
+        ax = representation.extract_aux_state(cs)
+        sensor = representation.compute_actor_sensor(rs, sa, noisy=False)
+        goals = {
+            ts.name: ts.extract_training_goal(motion, mt, ax) for ts in task_specs
+        }
+        a = actor(build_actor_obs_td(goals, sensor.unsqueeze(1)))
+        sim_obs, rew, _, _ = env.step(a)
+        sim_return += rew.to(device)
+        sim_rep_states.append(representation.represent(sim_obs["full_state"].to(device)))
+
+    # 2) Roll out the SAME deterministic actor in WorldModelEnv from the EXACT same start.
+    start_batch = TensorDict(
+        {
+            "state": start_state,
+            "prev_action": start_prev_action,
+            "motion_time": start_motion_time,
+            "sim_ctx": start_sim_ctx,
+            "actor_obs": start_actor_obs,
+        },
+        batch_size=[env.num_envs],
+    )
+    wm_obs = wm_env.reset(start_batch)
+    imag_return = torch.zeros(env.num_envs, device=device)
+    imag_rep_states: list[torch.Tensor] = []
+    for _ in range(horizon):
+        a = actor(wm_obs)
+        wm_obs, rew, _ = wm_env.step(a)
+        imag_return += rew.to(device)
+        imag_rep_states.append(wm_env.rep_state.clone())
+
+    if was_training:
+        actor.train()
+
+    sim_r = float(sim_return.mean().item())
+    imag_r = float(imag_return.mean().item())
+    state_mse = float(
+        (torch.stack(imag_rep_states) - torch.stack(sim_rep_states))
+        .pow(2)
+        .mean()
+        .item()
+    )
+    return {
+        "sim_return": sim_r,
+        "imagined_return": imag_r,
+        "return_gap": abs(imag_r - sim_r),
+        "state_mse": state_mse,
+    }

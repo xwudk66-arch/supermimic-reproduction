@@ -136,7 +136,7 @@ class DataCollector:
 
     def collect_step(self) -> dict[str, torch.Tensor]:
         """Run one parallel env step, insert transition into replay buffer, advance history, and flush norms."""
-        with torch.inference_mode():
+        with torch.no_grad():
             obs = self.env.get_observations()
             curr_states = obs["full_state"].to(self.device).clone()
             sim_actor_obs = obs["actor"].to(self.device).clone()
