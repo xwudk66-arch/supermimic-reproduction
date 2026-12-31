@@ -390,7 +390,7 @@ class SuperMimicTrainer:
         )
         for pg in self.wm_learner.optimizer.param_groups:
             pg["lr"] = self.cfg.wm.lr * factor
-        for pg in self.policy_learner.optimizer.param_groups:
+        for pg in self.policy_learner.actor_optimizer.param_groups:
             pg["lr"] = self.cfg.policy.lr * factor
         for pg in self.policy_learner.critic_optimizer.param_groups:
             pg["lr"] = self.cfg.policy.lr * factor
