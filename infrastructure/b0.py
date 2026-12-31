@@ -42,10 +42,33 @@ def convert():
     )
 
 
-def make_env(num_envs=2, device="cpu"):
-    cfg = load_env_cfg(TASK)
+def make_env(
+    num_envs: int = 2,
+    device: str = "cpu",
+    *,
+    motion_file: str | list[str] | None = None,
+    play: bool = False,
+    sampling_mode: str | None = None,
+):
+    cfg = load_env_cfg(TASK, play=play)
     cfg.scene.num_envs = num_envs
-    cfg.commands["motion"].motion_file = str(DATA / "walk.npz")
+    cfg.commands["motion"].motion_file = (
+        str(DATA / "walk.npz") if motion_file is None else motion_file
+    )
+    if play:
+        # Strict Appendix F.1 evaluation: fixed friction 1.0, no DR or initial pose/vel noise.
+        cfg.events.pop("base_com", None)
+        cfg.events.pop("encoder_bias", None)
+        if "foot_friction" in cfg.events:
+            cfg.events["foot_friction"].params["ranges"] = (1.0, 1.0)
+        cfg.commands["motion"].pose_range = {}
+        cfg.commands["motion"].velocity_range = {}
+        cfg.commands["motion"].joint_position_range = (0.0, 0.0)
+        cfg.commands["motion"].sampling_mode = "start"
+    elif sampling_mode is not None:
+        cfg.commands["motion"].sampling_mode = (
+            "external" if sampling_mode == "return" else sampling_mode
+        )
     return RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg=cfg, device=device))
 
 
