@@ -52,6 +52,10 @@ Give **every single function** its own dedicated section (never lump multiple fu
 7. **Numerical Example** — concrete numbers / ASCII diagram tracing input to output.
 8. **Run Test** — exact `pytest` command and expected output.
 
-## 5. Solution Policy
+## 5. Implementation & Walkthrough Policy (Updated 2026-12-31 for B4–B10)
 
-- Never write the learner's solution code unless explicitly asked. Toy API examples must use unrelated tiny tensors.
+- Starting from B4 onward, **implement one task at a time directly in the repository**, run its tests to verify, and then deliver a thorough, plain-language walkthrough of the implemented code (one task per turn):
+  - Explain why each function exists and how it connects to the paper main text.
+  - Explain every input/output shape and dtype, every `self.*` attribute, and the internal essence of every external API used.
+  - Explain the implementation logic line-by-line / block-by-block through concrete scenarios and "what would break if written naively".
+- Wait for the learner to confirm they understand the current task before implementing and explaining the next task.
