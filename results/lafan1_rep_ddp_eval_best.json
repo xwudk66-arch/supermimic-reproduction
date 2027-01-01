@@ -1,0 +1,291 @@
+{
+  "normalized_return": 0.9306572276658114,
+  "failed_motions": 0,
+  "total_clips": 40,
+  "failure_rate": 0.0,
+  "mean_completion": 1.0,
+  "min_clip_return": 0.8746535676845617,
+  "max_clip_return": 0.9768645104436775,
+  "per_clip": [
+    {
+      "name": "dance1_subject1",
+      "normalized_return": 0.9235353642505324,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 6574
+    },
+    {
+      "name": "dance1_subject2",
+      "normalized_return": 0.8746535676845617,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 6574
+    },
+    {
+      "name": "dance1_subject3",
+      "normalized_return": 0.9449446547726018,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 6574
+    },
+    {
+      "name": "dance2_subject1",
+      "normalized_return": 0.8931052138553299,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 11284
+    },
+    {
+      "name": "dance2_subject2",
+      "normalized_return": 0.9001234724495647,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 11284
+    },
+    {
+      "name": "dance2_subject3",
+      "normalized_return": 0.947258484487171,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 11284
+    },
+    {
+      "name": "dance2_subject4",
+      "normalized_return": 0.9052746492233892,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 11284
+    },
+    {
+      "name": "dance2_subject5",
+      "normalized_return": 0.9389250732573341,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 11284
+    },
+    {
+      "name": "fallAndGetUp1_subject1",
+      "normalized_return": 0.9119766362356941,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 8411
+    },
+    {
+      "name": "fallAndGetUp1_subject4",
+      "normalized_return": 0.9049398850884364,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 8411
+    },
+    {
+      "name": "fallAndGetUp1_subject5",
+      "normalized_return": 0.911139126481681,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 8411
+    },
+    {
+      "name": "fallAndGetUp2_subject2",
+      "normalized_return": 0.919160034105209,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 8196
+    },
+    {
+      "name": "fallAndGetUp2_subject3",
+      "normalized_return": 0.8853032855161302,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 8196
+    },
+    {
+      "name": "fallAndGetUp3_subject1",
+      "normalized_return": 0.9341962989084218,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 5109
+    },
+    {
+      "name": "fight1_subject2",
+      "normalized_return": 0.9096571406556297,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 12244
+    },
+    {
+      "name": "fight1_subject3",
+      "normalized_return": 0.9228933394018521,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 12244
+    },
+    {
+      "name": "fight1_subject5",
+      "normalized_return": 0.9382284535678551,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 12244
+    },
+    {
+      "name": "fightAndSports1_subject1",
+      "normalized_return": 0.9165539255963915,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 12257
+    },
+    {
+      "name": "fightAndSports1_subject4",
+      "normalized_return": 0.9155975620678136,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 12257
+    },
+    {
+      "name": "jumps1_subject1",
+      "normalized_return": 0.9257717209043347,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 12222
+    },
+    {
+      "name": "jumps1_subject2",
+      "normalized_return": 0.8778865169009797,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 12222
+    },
+    {
+      "name": "jumps1_subject5",
+      "normalized_return": 0.9282383982361303,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 12222
+    },
+    {
+      "name": "run1_subject2",
+      "normalized_return": 0.9327352538241169,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 11891
+    },
+    {
+      "name": "run1_subject5",
+      "normalized_return": 0.9194316430889928,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 11891
+    },
+    {
+      "name": "run2_subject1",
+      "normalized_return": 0.9223921034071181,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 12241
+    },
+    {
+      "name": "run2_subject4",
+      "normalized_return": 0.9166234832963133,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 12241
+    },
+    {
+      "name": "sprint1_subject2",
+      "normalized_return": 0.9392613704629714,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 13656
+    },
+    {
+      "name": "sprint1_subject4",
+      "normalized_return": 0.9164976485261809,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 13656
+    },
+    {
+      "name": "walk1_subject1",
+      "normalized_return": 0.9720022184749331,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 13066
+    },
+    {
+      "name": "walk1_subject2",
+      "normalized_return": 0.9666531749306353,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 13066
+    },
+    {
+      "name": "walk1_subject5",
+      "normalized_return": 0.9603998860863949,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 13066
+    },
+    {
+      "name": "walk2_subject1",
+      "normalized_return": 0.9497966260208474,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 11909
+    },
+    {
+      "name": "walk2_subject3",
+      "normalized_return": 0.9609038148264297,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 11909
+    },
+    {
+      "name": "walk2_subject4",
+      "normalized_return": 0.9610954082208389,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 11909
+    },
+    {
+      "name": "walk3_subject1",
+      "normalized_return": 0.9640837063754562,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 12331
+    },
+    {
+      "name": "walk3_subject2",
+      "normalized_return": 0.967982729179339,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 12331
+    },
+    {
+      "name": "walk3_subject3",
+      "normalized_return": 0.9427974357512166,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 12331
+    },
+    {
+      "name": "walk3_subject4",
+      "normalized_return": 0.9649808687208536,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 12331
+    },
+    {
+      "name": "walk3_subject5",
+      "normalized_return": 0.9624244213490978,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 12331
+    },
+    {
+      "name": "walk4_subject1",
+      "normalized_return": 0.9768645104436775,
+      "failed": false,
+      "completion": 1.0,
+      "frames": 8196
+    }
+  ]
+}
