@@ -17,7 +17,7 @@ from pathlib import Path
 
 import torch
 import torch.nn as nn
-from mjlab.rl.rsl_rl_utils import EmpiricalNormalization
+from rsl_rl.modules import EmpiricalNormalization
 from torch.distributions import Normal
 
 from actor import MultiEncoderAE, build_mlp
