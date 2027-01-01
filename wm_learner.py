@@ -7,7 +7,19 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
+import torch.distributed as dist
 from tensordict import TensorDict
+
+
+def _average_grads(params: list[torch.nn.Parameter]) -> None:
+    """Average parameter gradients across DDP ranks (no-op on single GPU / CPU)."""
+    if not (dist.is_available() and dist.is_initialized()):
+        return
+    if dist.get_world_size() <= 1:
+        return
+    for p in params:
+        if p.grad is not None:
+            dist.all_reduce(p.grad, op=dist.ReduceOp.AVG)
 
 if TYPE_CHECKING:
     from world_model import Dynamics, GenCoordRepresentation
@@ -137,6 +149,7 @@ class WorldModelLearner:
 
             self.optimizer.zero_grad(set_to_none=True)
             loss_state.backward()
+            _average_grads(self._all_params)
             torch.nn.utils.clip_grad_norm_(
                 self._all_params, max_norm=self.cfg.max_grad_norm
             )

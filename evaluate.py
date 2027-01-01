@@ -235,6 +235,8 @@ def evaluate_clips_strict(
     per_clip_norm_ret: list[float] = []
     per_clip_failed: list[bool] = []
     per_clip_completion: list[float] = []
+    per_clip_details: list[dict[str, Any]] = []
+    motion_names = getattr(motion, "motion_names", [f"clip_{i}" for i in range(num_clips)])
 
     for batch_start in range(0, num_clips, num_envs):
         batch_end = min(batch_start + num_envs, num_clips)
@@ -323,11 +325,22 @@ def evaluate_clips_strict(
                 sim_history = torch.where(reset_mask, next_sensor.unsqueeze(1), shifted)
 
         for i in range(k):
+            clip_idx = batch_start + i
             denom = max(float(clip_max_steps[i].item()) * max_step_reward, 1e-8)
-            per_clip_norm_ret.append(float(total_return[i].item()) / denom)
-            per_clip_failed.append(bool(failed[i].item()))
-            per_clip_completion.append(
-                min(float(survived[i].item()) / float(clip_max_steps[i].item()), 1.0)
+            nr = float(total_return[i].item()) / denom
+            fl = bool(failed[i].item())
+            comp = min(float(survived[i].item()) / float(clip_max_steps[i].item()), 1.0)
+            per_clip_norm_ret.append(nr)
+            per_clip_failed.append(fl)
+            per_clip_completion.append(comp)
+            per_clip_details.append(
+                {
+                    "name": str(motion_names[clip_idx]) if clip_idx < len(motion_names) else f"clip_{clip_idx}",
+                    "normalized_return": nr,
+                    "failed": fl,
+                    "completion": comp,
+                    "frames": int(batch_lengths[i].item()),
+                }
             )
 
     if was_training:
@@ -342,4 +355,5 @@ def evaluate_clips_strict(
         "mean_completion": sum(per_clip_completion) / max(num_clips, 1),
         "min_clip_return": min(per_clip_norm_ret) if per_clip_norm_ret else 0.0,
         "max_clip_return": max(per_clip_norm_ret) if per_clip_norm_ret else 0.0,
+        "per_clip": per_clip_details,
     }

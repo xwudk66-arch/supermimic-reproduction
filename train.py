@@ -1,15 +1,18 @@
 """B9: Online Alternating SuperMimic Training Loop (Paper Algorithm A.1).
 
-Supports both fast local CPU smoke runs and full GPU paper-scale training
-(TF32, ReturnSampler, Table A.5 replay ratio & cosine LR schedule, periodic
-strict Appendix F.1 full-clip evaluation, and checkpoint save/resume).
+Supports fast local CPU smoke runs, single-GPU runs, and multi-GPU data-parallel
+training via ``torchrun`` (Paper Table A.5: averaged gradients across GPUs,
+TF32, ReturnSampler, cosine LR schedule, periodic strict Appendix F.1 per-clip
+evaluation, and checkpoint save/resume).
 """
 
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import math
+import os
 import sys
 import time
 from dataclasses import asdict, dataclass, field
@@ -17,6 +20,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import torch
+import torch.distributed as dist
 
 if sys.platform == "win32" and not torch.cuda.is_available():
     torch._dynamo.config.disable = True
@@ -63,7 +67,7 @@ class Ratio:
 
 @dataclass
 class SuperMimicTrainCfg:
-    """Training configuration supporting both fast CPU smoke runs and paper-scale GPU runs."""
+    """Training configuration supporting CPU smoke, 1-GPU, and 2-GPU DDP runs."""
 
     num_envs: int = 2
     buffer_size: int = 256
@@ -116,7 +120,7 @@ class SuperMimicTrainCfg:
 
 
 def make_gpu_preset(
-    preset: Literal["gpu-walk", "gpu-lafan1"],
+    preset: Literal["gpu-walk", "gpu-lafan1", "gpu-lafan1-ddp"],
     *,
     motion_file: str | list[str] | None = None,
     device: str = "cuda:0",
@@ -124,7 +128,7 @@ def make_gpu_preset(
     max_iterations: int | None = None,
     save_dir: str | None = None,
 ) -> SuperMimicTrainCfg:
-    """Build a paper-aligned GPU config for RTX 4090 (48 GB) single-GPU training."""
+    """Build paper-aligned GPU configs for 48 GB RTX 4090 (1-GPU or 2-GPU DDP)."""
     if preset == "gpu-walk":
         return SuperMimicTrainCfg(
             num_envs=2048 if num_envs is None else num_envs,
@@ -164,7 +168,51 @@ def make_gpu_preset(
             save_dir="runs/gpu_walk" if save_dir is None else save_dir,
             device=device,
         )
-    # gpu-lafan1: Paper Table A.4 network widths & H=32, tuned for 48 GB RTX 4090 VRAM
+    if preset == "gpu-lafan1-ddp":
+        # Exact Paper Table A.4 & Table A.5 scale across 2x 48 GB RTX 4090:
+        # 2048 envs/GPU * 2 = 4096 envs; 5 WM batches/GPU * 2 = 10x2048;
+        # 2048 policy batch/GPU * 2 = 4096 rollouts; LR = sqrt(2) * 2e-4;
+        # UTD = 2048 / 5 / 2048 / 8 * 16 = 0.4; cosine decay over 250,000 iters.
+        lr_2gpu = math.sqrt(2.0) * 2e-4
+        return SuperMimicTrainCfg(
+            num_envs=2048 if num_envs is None else num_envs,
+            buffer_size=1000,
+            motion_file=motion_file,
+            sampling_mode="return",
+            actor_obs_mode="rep_state",
+            history_length=1,
+            action_noise_std=0.1,
+            termination_softness=0.05,
+            latent_dim=32,
+            dynamics_hidden_dims=(2048, 2048, 2048),
+            actor_hidden_dims=(2048, 1024, 512, 256),
+            critic_hidden_dims=(256, 128),
+            wm=WorldModelLearnerCfg(lr=lr_2gpu, num_batches=5, batch_size=2048, horizon=8),
+            policy=ActorCriticPolicyLearnerCfg(
+                lr=lr_2gpu,
+                num_batches=1,
+                batch_size=2048,
+                horizon=32,
+                gamma=0.99,
+                lam=0.95,
+                critic_epochs=5,
+                critic_minibatches=4,
+            ),
+            max_iterations=25_000 if max_iterations is None else max_iterations,
+            replay_ratio=16.0,
+            lr_cosine_decay=True,
+            lr_decay_iters=250_000,
+            lr_min_ratio=0.03,
+            use_tf32=True,
+            use_compile=True,
+            log_interval=100,
+            eval_interval=2500,
+            eval_num_envs=40,
+            save_interval=2500,
+            save_dir="runs/gpu_lafan1_ddp" if save_dir is None else save_dir,
+            device=device,
+        )
+    # gpu-lafan1: single 48 GB RTX 4090 preset
     return SuperMimicTrainCfg(
         num_envs=2048 if num_envs is None else num_envs,
         buffer_size=1000,
@@ -192,7 +240,7 @@ def make_gpu_preset(
         max_iterations=15_000 if max_iterations is None else max_iterations,
         replay_ratio=16.0,
         lr_cosine_decay=True,
-        lr_decay_iters=15_000 if max_iterations is None else max_iterations,
+        lr_decay_iters=250_000,
         lr_min_ratio=0.03,
         use_tf32=True,
         use_compile=True,
@@ -210,9 +258,28 @@ class SuperMimicTrainer:
 
     def __init__(self, cfg: SuperMimicTrainCfg, env=None) -> None:
         self.cfg = cfg
-        self.device = cfg.device
-        torch.manual_seed(cfg.seed)
-        if cfg.use_tf32 and "cuda" in cfg.device and torch.cuda.is_available():
+        self.world_size = int(os.environ.get("WORLD_SIZE", "1"))
+        self.rank = int(os.environ.get("RANK", "0"))
+        self.local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+        self.is_distributed = self.world_size > 1
+        self._owns_pg = False
+
+        if self.is_distributed:
+            if not dist.is_initialized():
+                torch.cuda.set_device(self.local_rank)
+                dist.init_process_group(
+                    backend="nccl",
+                    timeout=datetime.timedelta(minutes=30),
+                )
+                self._owns_pg = True
+            self.device = f"cuda:{self.local_rank}"
+            self.cfg.device = self.device
+        else:
+            self.device = cfg.device
+
+        self.is_main = self.rank == 0
+        torch.manual_seed(cfg.seed + self.rank * 1000)
+        if cfg.use_tf32 and "cuda" in self.device and torch.cuda.is_available():
             torch.set_float32_matmul_precision("high")
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
@@ -221,7 +288,7 @@ class SuperMimicTrainer:
         self.env = (
             make_env(
                 num_envs=cfg.num_envs,
-                device=cfg.device,
+                device=self.device,
                 motion_file=cfg.motion_file,
                 play=False,
                 sampling_mode=cfg.sampling_mode,
@@ -285,6 +352,9 @@ class SuperMimicTrainer:
             critic_input_dim, cfg.critic_hidden_dims, output_dim=1
         ).to(self.device)
 
+        if self.is_distributed:
+            self._broadcast_models()
+
         # B1: Replay Buffer
         schema = build_buffer_schema(
             full_state_dim=num_full_state,
@@ -331,7 +401,7 @@ class SuperMimicTrainer:
             history_length=cfg.history_length,
             termination_softness=cfg.termination_softness,
         )
-        if cfg.use_compile and "cuda" in cfg.device and torch.cuda.is_available():
+        if cfg.use_compile and "cuda" in self.device and torch.cuda.is_available():
             self.wm_env.step = torch.compile(self.wm_env.step)
             self.wm_env.reset = torch.compile(self.wm_env.reset)
 
@@ -359,6 +429,30 @@ class SuperMimicTrainer:
                 )
 
         self._eval_env: Any | None = None
+
+    def _broadcast_models(self) -> None:
+        """Broadcast parameters and buffers of dynamics/actor/critic from rank 0."""
+        for module in (self.dynamics, self.actor, self.critic):
+            for p in module.parameters():
+                dist.broadcast(p.data, src=0)
+            for b in module.buffers():
+                dist.broadcast(b.data, src=0)
+
+    def _sync_normalizers(self) -> None:
+        """Keep running normalizer statistics aligned across DDP ranks."""
+        if not self.is_distributed:
+            return
+        norms = [
+            *self.dynamics.normalizers(),
+            self.actor.obs_normalizer,
+            *self.actor.goal_normalizers.values(),
+        ]
+        for norm in norms:
+            for b in norm.buffers():
+                if b.is_floating_point():
+                    dist.all_reduce(b.data, op=dist.ReduceOp.AVG)
+                else:
+                    dist.broadcast(b.data, src=0)
 
     def _has_valid_wm_window(self) -> bool:
         """Check whether the replay buffer currently contains at least one valid WM window."""
@@ -421,18 +515,21 @@ class SuperMimicTrainer:
         self.collector.reset()
         history: list[dict[str, float]] = []
 
-        save_root = Path(self.cfg.save_dir) if self.cfg.save_dir else None
+        save_root = Path(self.cfg.save_dir) if (self.cfg.save_dir and self.is_main) else None
         metrics_file = None
         if save_root is not None:
             save_root.mkdir(parents=True, exist_ok=True)
+            cfg_dump = asdict(self.cfg)
+            cfg_dump["world_size"] = self.world_size
             (save_root / "config.json").write_text(
-                json.dumps(asdict(self.cfg), indent=2, default=str), encoding="utf-8"
+                json.dumps(cfg_dump, indent=2, default=str), encoding="utf-8"
             )
             metrics_file = (save_root / "metrics.jsonl").open("a", encoding="utf-8")
 
         base = self.env.unwrapped
         motion_cmd = base.command_manager.get_term("motion")
         t_start = time.time()
+        eval_time_total = 0.0
         last_record_losses: dict[str, float] = {}
         best_eval_return = -float("inf")
 
@@ -448,6 +545,7 @@ class SuperMimicTrainer:
                     self.replay_buffer._storage["state"][:, last_col],
                     self.replay_buffer._storage["action"][:, last_col],
                 )
+                self._sync_normalizers()
 
                 # Optional Appendix D.1 ReturnSampler update
                 if self._sampler is not None:
@@ -468,14 +566,23 @@ class SuperMimicTrainer:
                 record: dict[str, float] = {
                     "step": float(step),
                     "elapsed_s": time.time() - t_start,
+                    "train_only_s": time.time() - t_start - eval_time_total,
                     "lr_scale": lr_scale,
                     "sim_reward": step_info["reward"].mean().item(),
                     **last_record_losses,
                 }
 
                 # Phase 2 & Phase 3: Fit World Model -> Improve Actor & Critic in Imagination
-                for _ in range(should_train(step)):
-                    if not self._has_valid_wm_window():
+                n_updates = should_train(step)
+                for _ in range(n_updates):
+                    can_sample = self._has_valid_wm_window()
+                    if self.is_distributed:
+                        flag = torch.tensor(
+                            [1 if can_sample else 0], dtype=torch.int32, device=self.device
+                        )
+                        dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+                        can_sample = bool(flag.item() == 1)
+                    if not can_sample:
                         continue
 
                     wm_batches = [
@@ -501,27 +608,37 @@ class SuperMimicTrainer:
                         record[k] = val
                         last_record_losses[k] = val
 
-                # Periodic strict Appendix F.1 evaluation
+                # Periodic strict Appendix F.1 evaluation (rank 0 only, synced via barrier)
                 if self.cfg.eval_interval > 0 and (
                     (step + 1) % self.cfg.eval_interval == 0 or step == iters - 1
                 ):
-                    eval_res = self.run_strict_eval()
-                    record["eval_normalized_return"] = eval_res["normalized_return"]
-                    record["eval_failed_motions"] = float(eval_res["failed_motions"])
-                    record["eval_mean_completion"] = eval_res["mean_completion"]
-                    print(
-                        f"  [Strict Eval @ Iter {step + 1:5d}] "
-                        f"norm_ret={eval_res['normalized_return']:.4f} | "
-                        f"failed={eval_res['failed_motions']}/{eval_res['total_clips']} | "
-                        f"completion={eval_res['mean_completion'] * 100:.1f}%",
-                        flush=True,
-                    )
-                    if (
-                        save_root is not None
-                        and eval_res["normalized_return"] > best_eval_return
-                    ):
-                        best_eval_return = eval_res["normalized_return"]
-                        self.save_checkpoint(save_root / "best.pt")
+                    t_ev = time.time()
+                    if self.is_main:
+                        eval_res = self.run_strict_eval()
+                        record["eval_normalized_return"] = eval_res["normalized_return"]
+                        record["eval_failed_motions"] = float(eval_res["failed_motions"])
+                        record["eval_mean_completion"] = eval_res["mean_completion"]
+                        print(
+                            f"  [Strict Eval @ Iter {step + 1:5d}] "
+                            f"norm_ret={eval_res['normalized_return']:.4f} | "
+                            f"failed={eval_res['failed_motions']}/{eval_res['total_clips']} | "
+                            f"completion={eval_res['mean_completion'] * 100:.1f}% | "
+                            f"train_only={record['train_only_s'] / 60.0:.1f}m",
+                            flush=True,
+                        )
+                        if save_root is not None:
+                            (save_root / f"eval_per_clip_{step + 1:06d}.json").write_text(
+                                json.dumps(eval_res, indent=2), encoding="utf-8"
+                            )
+                            if eval_res["normalized_return"] > best_eval_return:
+                                best_eval_return = eval_res["normalized_return"]
+                                self.save_checkpoint(save_root / "best.pt")
+                                (save_root / "eval_best.json").write_text(
+                                    json.dumps(eval_res, indent=2), encoding="utf-8"
+                                )
+                    if self.is_distributed:
+                        dist.barrier()
+                    eval_time_total += time.time() - t_ev
 
                 if (
                     save_root is not None
@@ -531,27 +648,29 @@ class SuperMimicTrainer:
                     self.save_checkpoint(save_root / f"ckpt_{step + 1:06d}.pt")
                     self.save_checkpoint(save_root / "latest.pt")
 
-                history.append(record)
-                if metrics_file is not None and (
-                    (step + 1) % self.cfg.log_interval == 0
-                    or "eval_normalized_return" in record
-                    or step == iters - 1
-                ):
-                    metrics_file.write(json.dumps(record) + "\n")
-                    metrics_file.flush()
+                if self.is_main:
+                    history.append(record)
+                    if metrics_file is not None and (
+                        (step + 1) % self.cfg.log_interval == 0
+                        or "eval_normalized_return" in record
+                        or step == iters - 1
+                    ):
+                        metrics_file.write(json.dumps(record) + "\n")
+                        metrics_file.flush()
 
-                if (step + 1) % self.cfg.log_interval == 0 or step == iters - 1:
-                    wm_l = record.get("Loss/state", float("nan"))
-                    pol_r = record.get("Policy/reward", float("nan"))
-                    val_l = record.get("Policy/value_function", float("nan"))
-                    print(
-                        f"[Iter {step + 1:5d}/{iters} | {record['elapsed_s']:6.1f}s] "
-                        f"sim_rew={record['sim_reward']:.4f} | "
-                        f"wm_loss={wm_l:.4f} | "
-                        f"imag_rew={pol_r:.4f} | "
-                        f"critic_loss={val_l:.4f}",
-                        flush=True,
-                    )
+                    if (step + 1) % self.cfg.log_interval == 0 or step == iters - 1:
+                        wm_l = record.get("Loss/state", float("nan"))
+                        pol_r = record.get("Policy/reward", float("nan"))
+                        val_l = record.get("Policy/value_function", float("nan"))
+                        print(
+                            f"[Iter {step + 1:5d}/{iters} | "
+                            f"train={record['train_only_s']:6.1f}s | total={record['elapsed_s']:6.1f}s] "
+                            f"sim_rew={record['sim_reward']:.4f} | "
+                            f"wm_loss={wm_l:.4f} | "
+                            f"imag_rew={pol_r:.4f} | "
+                            f"critic_loss={val_l:.4f}",
+                            flush=True,
+                        )
         finally:
             if metrics_file is not None:
                 metrics_file.close()
@@ -578,6 +697,8 @@ class SuperMimicTrainer:
         self.actor.load_state_dict(ckpt["actor"])
         self.critic.load_state_dict(ckpt["critic"])
         self.sim_context.load_state_dict(ckpt["sim_context"])
+        if self.is_distributed:
+            self._broadcast_models()
 
     def close(self) -> None:
         if self._eval_env is not None:
@@ -585,13 +706,15 @@ class SuperMimicTrainer:
             self._eval_env = None
         if self._owns_env:
             self.env.close()
+        if self._owns_pg and dist.is_initialized():
+            dist.destroy_process_group()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run SuperMimic training loop")
     parser.add_argument(
         "--preset",
-        choices=["smoke", "gpu-walk", "gpu-lafan1"],
+        choices=["smoke", "gpu-walk", "gpu-lafan1", "gpu-lafan1-ddp"],
         default="smoke",
     )
     parser.add_argument("--motion-file", type=str, default=None)
@@ -631,7 +754,8 @@ def main() -> None:
     trainer = SuperMimicTrainer(cfg)
     if args.resume:
         trainer.load_checkpoint(args.resume)
-        print(f"[INFO] Resumed checkpoint from {args.resume}", flush=True)
+        if trainer.is_main:
+            print(f"[INFO] Resumed checkpoint from {args.resume}", flush=True)
 
     try:
         if args.preset == "smoke":
@@ -642,7 +766,7 @@ def main() -> None:
                 trainer.task_specs,
                 num_steps=args.eval_steps,
                 history_length=cfg.history_length,
-                device=cfg.device,
+                device=trainer.device,
             )
             print("[Eval before training]", before, flush=True)
             trainer.train()
@@ -653,7 +777,7 @@ def main() -> None:
                 trainer.task_specs,
                 num_steps=args.eval_steps,
                 history_length=cfg.history_length,
-                device=cfg.device,
+                device=trainer.device,
             )
             print("[Eval after training] ", after, flush=True)
             gap = compare_imagined_vs_simulated(
@@ -664,26 +788,44 @@ def main() -> None:
                 trainer.sim_context,
                 trainer.task_specs,
                 horizon=8,
-                device=cfg.device,
+                device=trainer.device,
             )
             print("[Imagined vs Sim gap] ", gap, flush=True)
         else:
-            before = trainer.run_strict_eval()
-            print("[Strict Eval before training]", before, flush=True)
+            if trainer.is_main:
+                before = trainer.run_strict_eval()
+                summary = {k: v for k, v in before.items() if k != "per_clip"}
+                print("[Strict Eval before training]", summary, flush=True)
+            if trainer.is_distributed:
+                dist.barrier()
+
             trainer.train()
-            after = trainer.run_strict_eval()
-            print("[Strict Eval after training] ", after, flush=True)
-            gap = compare_imagined_vs_simulated(
-                trainer.env,
-                trainer.wm_env,
-                trainer.actor,
-                trainer.representation,
-                trainer.sim_context,
-                trainer.task_specs,
-                horizon=8,
-                device=cfg.device,
-            )
-            print("[Imagined vs Sim gap] ", gap, flush=True)
+
+            if trainer.is_main:
+                after = trainer.run_strict_eval()
+                summary = {k: v for k, v in after.items() if k != "per_clip"}
+                print("[Strict Eval after training] ", summary, flush=True)
+                if cfg.save_dir:
+                    Path(cfg.save_dir, "eval_final.json").write_text(
+                        json.dumps(after, indent=2), encoding="utf-8"
+                    )
+                gap = compare_imagined_vs_simulated(
+                    trainer.env,
+                    trainer.wm_env,
+                    trainer.actor,
+                    trainer.representation,
+                    trainer.sim_context,
+                    trainer.task_specs,
+                    horizon=8,
+                    device=trainer.device,
+                )
+                print("[Imagined vs Sim gap] ", gap, flush=True)
+                if cfg.save_dir:
+                    Path(cfg.save_dir, "imagined_vs_sim.json").write_text(
+                        json.dumps(gap, indent=2), encoding="utf-8"
+                    )
+            if trainer.is_distributed:
+                dist.barrier()
     finally:
         trainer.close()
 

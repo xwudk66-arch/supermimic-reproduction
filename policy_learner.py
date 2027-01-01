@@ -7,8 +7,20 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from tensordict import TensorDict
+
+
+def _average_grads(params: list[nn.Parameter]) -> None:
+    """Average parameter gradients across DDP ranks (no-op on single GPU / CPU)."""
+    if not (dist.is_available() and dist.is_initialized()):
+        return
+    if dist.get_world_size() <= 1:
+        return
+    for p in params:
+        if p.grad is not None:
+            dist.all_reduce(p.grad, op=dist.ReduceOp.AVG)
 
 if TYPE_CHECKING:
     from imagination import WorldModelEnv
@@ -143,6 +155,7 @@ class BpttPolicyLearner:
 
         self.actor_optimizer.zero_grad(set_to_none=True)
         loss.backward()
+        _average_grads(self.actor_params)
         grad_norm = torch.nn.utils.clip_grad_norm_(
             self.actor_params, max_norm=cfg.max_grad_norm
         )
@@ -227,6 +240,7 @@ class ActorCriticPolicyLearner(BpttPolicyLearner):
                 loss = (ret_flat[idx] - pred).pow(2).mean()
                 self.critic_optimizer.zero_grad(set_to_none=True)
                 loss.backward()
+                _average_grads(self.critic_params)
                 torch.nn.utils.clip_grad_norm_(
                     self.critic_params, max_norm=self.cfg.max_grad_norm
                 )
