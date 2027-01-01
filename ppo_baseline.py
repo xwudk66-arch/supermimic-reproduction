@@ -228,13 +228,10 @@ def main() -> None:
                 buf_timeout = []
 
                 with torch.no_grad():
+                    actor.eval()
+                    critic_norm.eval()
                     for _ in range(num_steps):
                         actor_td, critic_obs, mt_before = build_obs_pair(obs)
-                        actor.train()
-                        actor.update_normalization(actor_td)
-                        critic_norm.train()
-                        critic_norm.update(critic_obs)
-                        critic_norm.eval()
 
                         dist_a, mu_a, std_a = policy.dist(actor_td)
                         act = dist_a.sample()
@@ -359,6 +356,17 @@ def main() -> None:
                         )
                         optimizer.step()
                         v_loss_mean += v_loss.item() / (epochs * num_mb)
+
+                # Update normalizers ONCE AFTER PPO epochs on the collected batch
+                # so rollout (f_mu, f_logp) and minibatch (mu_new, new_logp) share
+                # identical normalizer stats (zero artificial KL drift).
+                with torch.no_grad():
+                    actor.train()
+                    actor.update_normalization(build_actor_obs_td({"motion": f_goal}, f_hist))
+                    actor.eval()
+                    critic_norm.train()
+                    critic_norm.update(torch.stack(buf_critic).flatten(0, 1))
+                    critic_norm.eval()
 
                 train_only_s += time.time() - t0
 
