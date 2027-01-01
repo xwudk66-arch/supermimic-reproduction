@@ -120,7 +120,7 @@ class SuperMimicTrainCfg:
 
 
 def make_gpu_preset(
-    preset: Literal["gpu-walk", "gpu-lafan1", "gpu-lafan1-ddp"],
+    preset: Literal["gpu-walk", "gpu-lafan1", "gpu-lafan1-ddp", "gpu-lafan1-proprio-ddp"],
     *,
     motion_file: str | list[str] | None = None,
     device: str = "cuda:0",
@@ -168,19 +168,20 @@ def make_gpu_preset(
             save_dir="runs/gpu_walk" if save_dir is None else save_dir,
             device=device,
         )
-    if preset == "gpu-lafan1-ddp":
+    if preset in ("gpu-lafan1-ddp", "gpu-lafan1-proprio-ddp"):
         # Exact Paper Table A.4 & Table A.5 scale across 2x 48 GB RTX 4090:
         # 2048 envs/GPU * 2 = 4096 envs; 5 WM batches/GPU * 2 = 10x2048;
         # 2048 policy batch/GPU * 2 = 4096 rollouts; LR = sqrt(2) * 2e-4;
         # UTD = 2048 / 5 / 2048 / 8 * 16 = 0.4; cosine decay over 250,000 iters.
+        is_proprio = preset == "gpu-lafan1-proprio-ddp"
         lr_2gpu = math.sqrt(2.0) * 2e-4
         return SuperMimicTrainCfg(
             num_envs=2048 if num_envs is None else num_envs,
             buffer_size=1000,
             motion_file=motion_file,
             sampling_mode="return",
-            actor_obs_mode="rep_state",
-            history_length=1,
+            actor_obs_mode="proprio" if is_proprio else "rep_state",
+            history_length=10 if is_proprio else 1,
             action_noise_std=0.1,
             termination_softness=0.05,
             latent_dim=32,
@@ -209,7 +210,11 @@ def make_gpu_preset(
             eval_interval=2500,
             eval_num_envs=40,
             save_interval=2500,
-            save_dir="runs/gpu_lafan1_ddp" if save_dir is None else save_dir,
+            save_dir=(
+                ("runs/gpu_lafan1_proprio_ddp" if is_proprio else "runs/gpu_lafan1_ddp")
+                if save_dir is None
+                else save_dir
+            ),
             device=device,
         )
     # gpu-lafan1: single 48 GB RTX 4090 preset
@@ -714,7 +719,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run SuperMimic training loop")
     parser.add_argument(
         "--preset",
-        choices=["smoke", "gpu-walk", "gpu-lafan1", "gpu-lafan1-ddp"],
+        choices=["smoke", "gpu-walk", "gpu-lafan1", "gpu-lafan1-ddp", "gpu-lafan1-proprio-ddp"],
         default="smoke",
     )
     parser.add_argument("--motion-file", type=str, default=None)
@@ -817,6 +822,7 @@ def main() -> None:
                     trainer.sim_context,
                     trainer.task_specs,
                     horizon=8,
+                    history_length=cfg.history_length,
                     device=trainer.device,
                 )
                 print("[Imagined vs Sim gap] ", gap, flush=True)

@@ -114,6 +114,7 @@ def compare_imagined_vs_simulated(
     task_specs: list[TaskSpec],
     *,
     horizon: int = 8,
+    history_length: int = 1,
     device: str = "cpu",
 ) -> dict[str, float]:
     """Compare undiscounted return and predicted state error on matched starts.
@@ -140,6 +141,11 @@ def compare_imagined_vs_simulated(
     sim_return = torch.zeros(env.num_envs, device=device)
     sim_rep_states: list[torch.Tensor] = []
     sim_obs = obs
+    sim_history: torch.Tensor | None = (
+        start_actor_obs.unsqueeze(1).repeat(1, history_length, 1)
+        if history_length > 1
+        else None
+    )
     for _ in range(horizon):
         cs = sim_obs["full_state"].to(device).clone()
         sa = sim_obs["actor"].to(device).clone()
@@ -147,25 +153,36 @@ def compare_imagined_vs_simulated(
         rs = representation.represent(cs)
         ax = representation.extract_aux_state(cs)
         sensor = representation.compute_actor_sensor(rs, sa, noisy=False)
+        hist = sensor.unsqueeze(1) if history_length == 1 else sim_history
         goals = {
             ts.name: ts.extract_training_goal(motion, mt, ax) for ts in task_specs
         }
-        a = actor(build_actor_obs_td(goals, sensor.unsqueeze(1)))
-        sim_obs, rew, _, _ = env.step(a)
+        a = actor(build_actor_obs_td(goals, hist))
+        sim_obs, rew, dones, _ = env.step(a)
         sim_return += rew.to(device)
         sim_rep_states.append(representation.represent(sim_obs["full_state"].to(device)))
+        if history_length > 1 and sim_history is not None:
+            next_sensor = sim_obs["actor"].to(device)
+            shifted = torch.cat([sim_history[:, 1:], next_sensor.unsqueeze(1)], dim=1)
+            reset_mask = dones.to(device).bool().view(-1, 1, 1)
+            sim_history = torch.where(reset_mask, next_sensor.unsqueeze(1), shifted)
 
     # 2) Roll out the SAME deterministic actor in WorldModelEnv from the EXACT same start.
-    start_batch = TensorDict(
-        {
-            "state": start_state,
-            "prev_action": start_prev_action,
-            "motion_time": start_motion_time,
-            "sim_ctx": start_sim_ctx,
-            "actor_obs": start_actor_obs,
-        },
-        batch_size=[env.num_envs],
-    )
+    start_fields: dict[str, torch.Tensor] = {
+        "state": start_state,
+        "prev_action": start_prev_action,
+        "motion_time": start_motion_time,
+        "sim_ctx": start_sim_ctx,
+        "actor_obs": start_actor_obs,
+    }
+    if history_length > 1:
+        start_fields["sensor_window"] = start_actor_obs.unsqueeze(1).repeat(
+            1, history_length, 1
+        )
+        pad = torch.ones(env.num_envs, history_length, dtype=torch.bool, device=device)
+        pad[:, -1] = False
+        start_fields["pad_mask"] = pad
+    start_batch = TensorDict(start_fields, batch_size=[env.num_envs])
     wm_obs = wm_env.reset(start_batch)
     imag_return = torch.zeros(env.num_envs, device=device)
     imag_rep_states: list[torch.Tensor] = []
