@@ -3,7 +3,8 @@
 Shares SuperMimic's exact motions, observations (proprio H=10 with sensor noise),
 rewards, terminations, domain randomization, ReturnSampler, Actor (MultiEncoderAE)
 and Critic (256, 128) architectures, and strict Appendix F.1 evaluator — using
-BeyondMimic's PPO hyperparameters (Paper §4.1) with a hard wall-clock budget.
+BeyondMimic / rsl_rl PPO hyperparameters (normalized critic obs, exact analytical
+Gaussian KL adaptive LR, GAE, clipped surrogate & value loss) with a hard wall-clock budget.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from pathlib import Path
 
 import torch
 import torch.nn as nn
+from mjlab.rl.rsl_rl_utils import EmpiricalNormalization
 from torch.distributions import Normal
 
 from actor import MultiEncoderAE, build_mlp
@@ -31,18 +33,15 @@ from world_model import GenCoordRepresentation
 class StochasticPolicyWrapper(nn.Module):
     """Wraps MultiEncoderAE with a learnable diagonal Gaussian std for PPO."""
 
-    def __init__(self, actor: MultiEncoderAE, action_dim: int, init_std: float = 1.0) -> None:
+    def __init__(self, actor: MultiEncoderAE, action_dim: int, init_std: float = 0.5) -> None:
         super().__init__()
         self.actor = actor
-        self.log_std = nn.Parameter(torch.full((action_dim,), math.log(init_std)))
+        self.std = nn.Parameter(torch.full((action_dim,), init_std))
 
-    def mean_action(self, obs_td) -> torch.Tensor:
-        return self.actor(obs_td)
-
-    def dist(self, obs_td) -> Normal:
+    def dist(self, obs_td) -> tuple[Normal, torch.Tensor, torch.Tensor]:
         mean = self.actor(obs_td)
-        std = self.log_std.clamp(-4.0, 1.0).exp().expand_as(mean)
-        return Normal(mean, std)
+        std = self.std.clamp(min=0.05, max=2.0).expand_as(mean)
+        return Normal(mean, std), mean, std
 
 
 def main() -> None:
@@ -117,12 +116,13 @@ def main() -> None:
             latent_bc_weight=0.0,
             history_length=args.history_length,
         ).to(device)
-        policy = StochasticPolicyWrapper(actor, num_actions, init_std=1.0).to(device)
+        policy = StochasticPolicyWrapper(actor, num_actions, init_std=0.5).to(device)
 
         critic_in_dim = rep.rep_state_dim + num_goals + sim_ctx_dim
+        critic_norm = EmpiricalNormalization(shape=[critic_in_dim]).to(device)
         critic = build_mlp(critic_in_dim, (256, 128), output_dim=1).to(device)
 
-        # BeyondMimic PPO hyperparameters (mjlab rl_cfg.py / Paper §4.1)
+        # BeyondMimic / rsl_rl PPO hyperparameters (mjlab rl_cfg.py / Paper §4.1)
         lr = 1.0e-3
         optimizer = torch.optim.Adam(
             list(policy.parameters()) + list(critic.parameters()), lr=lr
@@ -215,12 +215,13 @@ def main() -> None:
                 t0 = time.time()
                 it += 1
 
-                # Rollout 24 steps in real MuJoCo simulator
                 buf_hist = []
                 buf_goal = []
                 buf_critic = []
                 buf_act = []
                 buf_logp = []
+                buf_mu = []
+                buf_std = []
                 buf_val = []
                 buf_rew = []
                 buf_done = []
@@ -231,10 +232,14 @@ def main() -> None:
                         actor_td, critic_obs, mt_before = build_obs_pair(obs)
                         actor.train()
                         actor.update_normalization(actor_td)
-                        dist_a = policy.dist(actor_td)
+                        critic_norm.train()
+                        critic_norm.update(critic_obs)
+                        critic_norm.eval()
+
+                        dist_a, mu_a, std_a = policy.dist(actor_td)
                         act = dist_a.sample()
                         logp = dist_a.log_prob(act).sum(-1)
-                        val = critic(critic_obs).squeeze(-1)
+                        val = critic(critic_norm(critic_obs)).squeeze(-1)
 
                         next_obs, rew, dones, extras = env.step(act)
                         rew = rew.to(device)
@@ -244,7 +249,6 @@ def main() -> None:
                         ).to(device=device, dtype=torch.bool)
                         terminated = dones_b & ~timeouts
 
-                        # Update ReturnSampler
                         clip_end = base.termination_manager.get_term("motion_end").to(device, torch.bool)
                         weights = sampler.record(
                             mt_before, rew, terminated, clip_end, timeouts & ~clip_end
@@ -252,7 +256,6 @@ def main() -> None:
                         if weights is not None:
                             motion_cmd.set_sampling_distribution(weights)
 
-                        # Advance proprio history ring
                         if args.history_length > 1 and sim_hist is not None:
                             next_s = rep.add_proprio_noise(next_obs["actor"].to(device))
                             shifted = torch.cat([sim_hist[:, 1:], next_s.unsqueeze(1)], dim=1)
@@ -263,6 +266,8 @@ def main() -> None:
                         buf_critic.append(critic_obs)
                         buf_act.append(act)
                         buf_logp.append(logp)
+                        buf_mu.append(mu_a)
+                        buf_std.append(std_a)
                         buf_val.append(val)
                         buf_rew.append(rew)
                         buf_done.append(terminated.float())
@@ -270,15 +275,14 @@ def main() -> None:
                         obs = next_obs
 
                     _, last_critic_obs, _ = build_obs_pair(obs)
-                    last_val = critic(last_critic_obs).squeeze(-1)
+                    critic_norm.eval()
+                    last_val = critic(critic_norm(last_critic_obs)).squeeze(-1)
 
-                # Compute GAE returns (bootstrapping timeouts cleanly)
                 T_s, N = num_steps, args.num_envs
                 rews = torch.stack(buf_rew)
                 vals = torch.stack(buf_val)
                 dones_t = torch.stack(buf_done)
                 timeouts_t = torch.stack(buf_timeout)
-                # Timeout bootstrap: add gamma * V(s_t) to reward when timed out (standard rsl_rl)
                 rews_boot = rews + gamma * vals * timeouts_t
                 adv = torch.zeros_like(rews)
                 gae = torch.zeros(N, device=device)
@@ -291,12 +295,13 @@ def main() -> None:
                     next_v = vals[t]
                 returns = adv + vals
 
-                # Flatten (T_s * N, ...)
                 f_hist = torch.stack(buf_hist).flatten(0, 1)
                 f_goal = torch.stack(buf_goal).flatten(0, 1)
-                f_crit = torch.stack(buf_critic).flatten(0, 1)
+                f_crit = critic_norm(torch.stack(buf_critic).flatten(0, 1)).detach()
                 f_act = torch.stack(buf_act).flatten(0, 1)
                 f_logp = torch.stack(buf_logp).flatten(0, 1)
+                f_mu = torch.stack(buf_mu).flatten(0, 1)
+                f_std = torch.stack(buf_std).flatten(0, 1)
                 f_val = vals.flatten(0, 1)
                 f_ret = returns.flatten(0, 1)
                 f_adv = adv.flatten(0, 1)
@@ -305,7 +310,7 @@ def main() -> None:
                 total_samples = T_s * N
                 mb_size = total_samples // num_mb
 
-                actor.eval()  # freeze running norm stats during PPO minibatches
+                actor.eval()
                 kl_mean = 0.0
                 v_loss_mean = 0.0
                 for _ in range(epochs):
@@ -313,9 +318,27 @@ def main() -> None:
                     for mb in range(num_mb):
                         idx = perm[mb * mb_size : (mb + 1) * mb_size]
                         td_mb = build_actor_obs_td({"motion": f_goal[idx]}, f_hist[idx])
-                        d_mb = policy.dist(td_mb)
+                        d_mb, mu_new, std_new = policy.dist(td_mb)
                         new_logp = d_mb.log_prob(f_act[idx]).sum(-1)
                         entropy = d_mb.entropy().sum(-1).mean()
+
+                        # Exact analytical diagonal Gaussian KL (matching rsl_rl)
+                        with torch.no_grad():
+                            kl = torch.sum(
+                                torch.log(std_new / f_std[idx] + 1e-5)
+                                + (f_std[idx].pow(2) + (f_mu[idx] - mu_new).pow(2))
+                                / (2.0 * std_new.pow(2))
+                                - 0.5,
+                                dim=-1,
+                            ).mean().item()
+                            if kl > desired_kl * 2.0:
+                                lr = max(1e-5, lr / 1.5)
+                            elif kl < desired_kl / 2.0 and kl > 0.0:
+                                lr = min(1e-2, lr * 1.5)
+                            for pg in optimizer.param_groups:
+                                pg["lr"] = lr
+                            kl_mean += kl / (epochs * num_mb)
+
                         ratio = (new_logp - f_logp[idx]).exp()
                         surr1 = -f_adv[idx] * ratio
                         surr2 = -f_adv[idx] * ratio.clamp(1.0 - clip_param, 1.0 + clip_param)
@@ -335,27 +358,16 @@ def main() -> None:
                             list(policy.parameters()) + list(critic.parameters()), 1.0
                         )
                         optimizer.step()
-
-                        with torch.no_grad():
-                            kl = (f_logp[idx] - new_logp).mean().abs().item()
-                            kl_mean += kl / (epochs * num_mb)
-                            v_loss_mean += v_loss.item() / (epochs * num_mb)
-
-                # Adaptive KL LR schedule (exact BeyondMimic / rsl_rl)
-                if kl_mean > desired_kl * 2.0:
-                    lr = max(1e-5, lr / 1.5)
-                elif kl_mean < desired_kl / 2.0 and kl_mean > 0.0:
-                    lr = min(1e-2, lr * 1.5)
-                for pg in optimizer.param_groups:
-                    pg["lr"] = lr
+                        v_loss_mean += v_loss.item() / (epochs * num_mb)
 
                 train_only_s += time.time() - t0
 
                 if it % 20 == 0:
+                    mean_std = policy.std.clamp(min=0.05, max=2.0).mean().item()
                     print(
                         f"[PPO Iter {it:4d} | train={train_only_s / 60.0:5.1f}m] "
                         f"sim_rew={rews.mean().item():.4f} | v_loss={v_loss_mean:.4f} | "
-                        f"kl={kl_mean:.4f} | lr={lr:.2e}",
+                        f"kl={kl_mean:.4f} | std={mean_std:.3f} | lr={lr:.2e}",
                         flush=True,
                     )
 
@@ -389,7 +401,6 @@ def main() -> None:
                         torch.save(actor.state_dict(), save_root / "best_actor.pt")
                     next_eval_s += args.eval_every_minutes * 60.0
 
-            # Final eval JSON
             final_ev = evaluate_clips_strict(
                 eval_env, actor, rep, task_specs,
                 history_length=args.history_length, device=device,
